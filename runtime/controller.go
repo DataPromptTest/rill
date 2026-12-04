@@ -319,16 +319,16 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.subscribersMu.Unlock()
 
 			for _, s := range subs {
+				// Holding s.mu for the whole batch means unsubscribing waits for an in-flight callback to return.
+				s.mu.Lock()
 				for _, e := range events {
-					// Skip subscribers that were unsubscribed after the snapshot was taken.
-					c.subscribersMu.Lock()
-					removed := s.removed
-					c.subscribersMu.Unlock()
-					if removed {
+					// Skip the subscriber if it was unsubscribed after the snapshot was taken.
+					if s.removed {
 						break
 					}
 					s.fn(e.event, e.name, e.resource)
 				}
+				s.mu.Unlock()
 			}
 		case <-ctx.Done(): // We've been asked to stop
 			stop = true
@@ -543,7 +543,8 @@ type SubscribeCallback func(e runtimev1.ResourceEvent, n *runtimev1.ResourceName
 // subscriber is a registered catalog event subscriber.
 type subscriber struct {
 	fn      SubscribeCallback
-	removed bool // Guarded by Controller.subscribersMu.
+	mu      sync.Mutex // Held while fn runs; guards removed.
+	removed bool       // Guarded by mu.
 }
 
 // Subscribe registers a callback that will receive resource update events.
@@ -562,8 +563,12 @@ func (c *Controller) Subscribe(ctx context.Context, fn SubscribeCallback) error 
 	c.subscribersMu.Unlock()
 
 	defer func() {
-		c.subscribersMu.Lock()
+		// Waits for an in-flight callback of this subscriber to return before marking it removed.
+		s.mu.Lock()
 		s.removed = true
+		s.mu.Unlock()
+
+		c.subscribersMu.Lock()
 		delete(c.subscribers, id)
 		c.subscribersMu.Unlock()
 	}()

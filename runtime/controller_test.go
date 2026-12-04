@@ -1220,10 +1220,13 @@ func TestSubscriberCallbackCanCallController(t *testing.T) {
 		_ = ctrl.Subscribe(ctx, func(_ runtimev1.ResourceEvent, _ *runtimev1.ResourceName, _ *runtimev1.Resource) {
 			once.Do(func() {
 				// Start a write that takes the controller's write lock while this callback is running.
+				writerStarted := make(chan struct{})
 				go func() {
+					close(writerStarted)
 					writerDone <- ctrl.Delete(context.Background(), barName)
 				}()
-				// Give the writer time to block on the write lock.
+				<-writerStarted
+				// Give the writer a short grace period to reach the write lock.
 				time.Sleep(200 * time.Millisecond)
 				// Reading from the controller inside a callback must not deadlock behind the waiting writer.
 				// The resource may already be gone, so only the call itself matters here.
@@ -1247,6 +1250,62 @@ func TestSubscriberCallbackCanCallController(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "controller write did not finish while a subscriber callback was running")
+	}
+}
+
+func TestUnsubscribeWaitsForInFlightCallback(t *testing.T) {
+	rt, id := testruntime.NewInstance(t)
+	testruntime.PutFiles(t, rt, id, map[string]string{
+		"/data/foo.csv":     "a,b,c,d,e\n1,2,3,4,5\n",
+		"/sources/foo.yaml": "connector: local_file\npath: data/foo.csv\n",
+		"/models/bar.sql":   "SELECT 1",
+	})
+	testruntime.ReconcileParserAndWait(t, rt, id)
+
+	ctrl, err := rt.Controller(context.Background(), id)
+	require.NoError(t, err)
+
+	fooName := &runtimev1.ResourceName{Kind: runtime.ResourceKindModel, Name: "foo"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var once sync.Once
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	subscribeDone := make(chan error, 1)
+	go func() {
+		subscribeDone <- ctrl.Subscribe(ctx, func(_ runtimev1.ResourceEvent, _ *runtimev1.ResourceName, _ *runtimev1.Resource) {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+	}()
+
+	// Give Subscribe time to register before triggering an event.
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, ctrl.Delete(context.Background(), fooName))
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "subscriber callback was not invoked")
+	}
+
+	// Unsubscribe while the callback is still running: Subscribe must not return until the callback returns.
+	cancel()
+	select {
+	case <-subscribeDone:
+		require.FailNow(t, "Subscribe returned while its callback was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-subscribeDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Subscribe did not return after its callback finished")
 	}
 }
 
