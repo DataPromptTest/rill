@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	goruntime "runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1195,6 +1197,41 @@ measures:
 	testruntime.RequireResource(t, rt, id, metricsRes)
 }
 
+// waitUntil polls cond until it returns true or a bounded deadline passes.
+func waitUntil(cond func() bool) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return true
+}
+
+// goroutineStackContains reports whether some goroutine's stack contains all the given fragments.
+func goroutineStackContains(fragments ...string) bool {
+	buf := make([]byte, 1<<20)
+	n := goruntime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = goruntime.Stack(buf, true)
+	}
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		matched := true
+		for _, f := range fragments {
+			if !strings.Contains(g, f) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func TestSubscriberCallbackCanCallController(t *testing.T) {
 	rt, id := testruntime.NewInstance(t)
 	testruntime.PutFiles(t, rt, id, map[string]string{
@@ -1226,8 +1263,12 @@ func TestSubscriberCallbackCanCallController(t *testing.T) {
 					writerDone <- ctrl.Delete(context.Background(), barName)
 				}()
 				<-writerStarted
-				// Give the writer a short grace period to reach the write lock.
-				time.Sleep(200 * time.Millisecond)
+				// Wait until the writer is parked on the controller's write lock, or has already finished.
+				if !waitUntil(func() bool {
+					return len(writerDone) > 0 || goroutineStackContains("TestSubscriberCallbackCanCallController.func", "(*Controller).Delete(", "sync.(*RWMutex).Lock(")
+				}) {
+					t.Error("writer did not reach the controller's write lock")
+				}
 				// Reading from the controller inside a callback must not deadlock behind the waiting writer.
 				// The resource may already be gone, so only the call itself matters here.
 				_, _ = ctrl.Get(context.Background(), fooName, false)
@@ -1236,8 +1277,10 @@ func TestSubscriberCallbackCanCallController(t *testing.T) {
 		})
 	}()
 
-	// Give Subscribe time to register before triggering an event.
-	time.Sleep(200 * time.Millisecond)
+	// Wait until Subscribe has registered the callback (it is parked in its select loop) before triggering an event.
+	require.True(t, waitUntil(func() bool {
+		return goroutineStackContains("TestSubscriberCallbackCanCallController.func", "(*Controller).Subscribe(")
+	}), "subscriber did not register")
 	require.NoError(t, ctrl.Delete(context.Background(), fooName))
 
 	select {
@@ -1283,8 +1326,10 @@ func TestUnsubscribeWaitsForInFlightCallback(t *testing.T) {
 		})
 	}()
 
-	// Give Subscribe time to register before triggering an event.
-	time.Sleep(200 * time.Millisecond)
+	// Wait until Subscribe has registered the callback (it is parked in its select loop) before triggering an event.
+	require.True(t, waitUntil(func() bool {
+		return goroutineStackContains("TestUnsubscribeWaitsForInFlightCallback.func", "(*Controller).Subscribe(")
+	}), "subscriber did not register")
 	require.NoError(t, ctrl.Delete(context.Background(), fooName))
 
 	select {
