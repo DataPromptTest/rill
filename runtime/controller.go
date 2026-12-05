@@ -129,7 +129,8 @@ type Controller struct {
 	// initialized indicates that the initial parse and reconcile has completed. See Initializing.
 	initialized atomic.Bool
 	// subscribers tracks subscribers to catalog events.
-	subscribers      map[int]SubscribeCallback
+	subscribers      map[int]*subscriber
+	subscribersMu    sync.Mutex // Guards subscribers and nextSubscriberID. Kept separate from mu so callbacks run without holding mu.
 	nextSubscriberID int
 	// idleWaits tracks goroutines waiting for the controller to become idle.
 	idleWaits      map[int]idleWait
@@ -156,7 +157,7 @@ func NewController(ctx context.Context, rt *Runtime, instanceID string, logger *
 		Activity:       ac,
 		closedCh:       make(chan struct{}),
 		reconcilers:    make(map[string]Reconciler),
-		subscribers:    make(map[int]SubscribeCallback),
+		subscribers:    make(map[int]*subscriber),
 		idleWaits:      make(map[int]idleWait),
 		queue:          make(map[string]*runtimev1.ResourceName),
 		queueUpdatedCh: make(chan struct{}, 1),
@@ -308,14 +309,27 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.catalog.resetEvents()
 			c.mu.Unlock()
 
-			// Need a read lock to prevent c.subscribers from being modified while we're iterating over it.
-			c.mu.RLock()
-			for _, fn := range c.subscribers {
-				for _, e := range events {
-					fn(e.event, e.name, e.resource)
-				}
+			// Snapshot the subscribers and deliver without holding c.mu, so callbacks can call the controller's read methods
+			// even while another goroutine waits for the write lock.
+			c.subscribersMu.Lock()
+			subs := make([]*subscriber, 0, len(c.subscribers))
+			for _, s := range c.subscribers {
+				subs = append(subs, s)
 			}
-			c.mu.RUnlock()
+			c.subscribersMu.Unlock()
+
+			for _, s := range subs {
+				// Holding s.mu for the whole batch means unsubscribing waits for an in-flight callback to return.
+				s.mu.Lock()
+				for _, e := range events {
+					// Skip the subscriber if it was unsubscribed after the snapshot was taken.
+					if s.removed {
+						break
+					}
+					s.fn(e.event, e.name, e.resource)
+				}
+				s.mu.Unlock()
+			}
 		case <-ctx.Done(): // We've been asked to stop
 			stop = true
 		}
@@ -526,24 +540,37 @@ func (c *Controller) List(ctx context.Context, kind, path string, clone bool) ([
 // SubscribeCallback is the callback type passed to Subscribe.
 type SubscribeCallback func(e runtimev1.ResourceEvent, n *runtimev1.ResourceName, r *runtimev1.Resource)
 
+// subscriber is a registered catalog event subscriber.
+type subscriber struct {
+	fn      SubscribeCallback
+	mu      sync.Mutex // Held while fn runs; guards removed.
+	removed bool       // Guarded by mu.
+}
+
 // Subscribe registers a callback that will receive resource update events.
 // The same callback function will not be invoked concurrently.
-// The callback function is invoked under a lock and must not call the controller.
+// The callback function is invoked on the controller's event loop without holding the controller lock, so it may call the controller's read methods.
 func (c *Controller) Subscribe(ctx context.Context, fn SubscribeCallback) error {
 	if err := c.checkRunning(); err != nil {
 		return err
 	}
 
-	c.mu.Lock()
+	c.subscribersMu.Lock()
 	id := c.nextSubscriberID
 	c.nextSubscriberID++
-	c.subscribers[id] = fn
-	c.mu.Unlock()
+	s := &subscriber{fn: fn}
+	c.subscribers[id] = s
+	c.subscribersMu.Unlock()
 
 	defer func() {
-		c.mu.Lock()
+		// Waits for an in-flight callback of this subscriber to return before marking it removed.
+		s.mu.Lock()
+		s.removed = true
+		s.mu.Unlock()
+
+		c.subscribersMu.Lock()
 		delete(c.subscribers, id)
-		c.mu.Unlock()
+		c.subscribersMu.Unlock()
 	}()
 
 	for {
